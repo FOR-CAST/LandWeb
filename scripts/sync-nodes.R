@@ -10,8 +10,11 @@
 ## submodules) and renv.
 ##
 ## Per node, over SSH: fast-forward the configured git branch, update submodules,
-## (re)create the configured symlinks, and renv::restore(). Non-destructive
-## (reports FAILED rather than resetting); supports --dry-run.
+## (re)create the configured symlinks, renv::restore() the default profile, then
+## restore any extra renv profiles listed in `crew.ssh.renv_profiles`. With
+## `crew.ssh.local_library = TRUE`, the packages of each restored library are then
+## copied out of the renv cache, so the node's workers load them from its own disk.
+## Non-destructive (reports FAILED rather than resetting); supports --dry-run.
 ##
 ## PARALLELISM + the renv cache. When RENV_PATHS_CACHE is on a shared (networked)
 ## filesystem, all nodes that share an OS *codename* also share one set of compiled
@@ -30,7 +33,8 @@
 ## control node is assumed already warmed by the control node's own renv library
 ## (it shares the same cache subtree), so those workers skip the warm step and fan
 ## out immediately. If that cache is in fact incomplete, those nodes simply compile
-## in parallel -- no worse than a cold run.
+## in parallel -- no worse than a cold run. That assumption covers only the libraries
+## the control node has restored: restore any `crew.ssh.renv_profiles` there first.
 ##
 ## Run from the PROJECT ROOT with the project's R (renv + jsonlite available):
 ##   Rscript scripts/sync-nodes.R            # do it
@@ -97,6 +101,119 @@ link_cmds <- if (length(symlinks)) {
   "true"
 }
 
+## extra renv profiles to restore on each node after the default one: character
+## vector of profile names, e.g. "landr". Optional (NULL -> default profile only).
+## Each node restores from renv/profiles/<profile>/renv.lock in its fast-forwarded
+## checkout, so the lockfile must be committed and pushed; this script only checks
+## that it exists here. RENV_PROFILE is set before R starts, so renv/activate.R
+## (sourced by the project .Rprofile) activates that profile rather than the default.
+renv_profiles <- getOption("crew.ssh.renv_profiles")
+if (length(renv_profiles)) {
+  ## "default" is renv's name for the root profile, and "." / ".." would resolve
+  ## the lockfile path outside renv/profiles/
+  if (
+    !is.character(renv_profiles) ||
+      !all(grepl("^[A-Za-z0-9._-]+$", renv_profiles)) ||
+      any(renv_profiles %in% c("default", ".", ".."))
+  ) {
+    stop(
+      "crew.ssh.renv_profiles must be profile names (letters, digits, '.', '_', '-'), ",
+      "other than 'default', '.' and '..'",
+      call. = FALSE
+    )
+  }
+  missing_lock <- renv_profiles[
+    !file.exists(file.path("renv", "profiles", renv_profiles, "renv.lock"))
+  ]
+  if (length(missing_lock)) {
+    stop(
+      "no renv/profiles/<profile>/renv.lock for crew.ssh.renv_profiles: ",
+      paste(missing_lock, collapse = ", "),
+      call. = FALSE
+    )
+  }
+}
+profile_cmds <- if (length(renv_profiles)) {
+  paste(
+    sprintf(
+      "echo '[renv] restore profile %s'\nRENV_PROFILE=%s %s -e 'renv::restore(prompt = FALSE)'",
+      renv_profiles,
+      renv_profiles,
+      rscript
+    ),
+    collapse = "\n"
+  )
+} else {
+  "true"
+}
+
+## copy packages from the renv cache into each node's project library after restoring,
+## so workers load them from the node's own disk instead of through symlinks into the
+## cache. Worth it when RENV_PATHS_CACHE is on a shared network filesystem: every R start
+## reads its packages from there, and many workers starting at once (or a node short of
+## memory dropping mapped library pages) load it heavily. Optional (default FALSE: keep
+## the symlinks). Only entries that are still symlinks are copied, so the first sync
+## copies the whole library (GBs per node) and later ones copy only the packages restore
+## has just linked. Like renv::isolate(), but one package at a time (copy to a temporary
+## name, then swap it in for the symlink), so a failed copy leaves the package linked.
+## Only a failed final rename, after the link is removed, leaves a package missing (its
+## copy kept under the temporary name), and the next sync's restore reinstalls it. Each
+## library: the default profile and every crew.ssh.renv_profiles entry. The library must
+## be inside the project: one elsewhere (RENV_PATHS_LIBRARY) may be shared between nodes,
+## so the sync stops rather than copy into it. Do not run it while workers use the library.
+local_library <- getOption("crew.ssh.local_library", FALSE)
+if (!isTRUE(local_library) && !isFALSE(local_library)) {
+  stop("crew.ssh.local_library must be TRUE or FALSE", call. = FALSE)
+}
+## shell commands copying one library's packages; `env` prefixes the Rscript call that
+## reports the library path (e.g. "RENV_PROFILE=landr ")
+copy_library_cmds <- function(env = "") {
+  c(
+    sprintf(
+      paste0(
+        "lib=$(%s%s -e 'cat(\"CREWSSH_LIB=\", renv::paths$library(), \"\\n\", sep = \"\")' ",
+        "| sed -n 's/^CREWSSH_LIB=//p')"
+      ),
+      env,
+      rscript
+    ),
+    "[ -d \"$lib\" ] || { echo \"crew.ssh: no project library at '$lib'\" >&2; exit 1; }",
+    "lib=$(CDPATH= cd -- \"$lib\" && pwd -P)",
+    paste0(
+      "case \"$lib\" in \"$(pwd -P)\"/*) ;; *) echo \"crew.ssh: the library $lib is outside ",
+      "the project and may be shared; not copying packages into it\" >&2; exit 1 ;; esac"
+    ),
+    "rm -rf \"$lib\"/*.crewssh-copy",
+    "for p in \"$lib\"/*; do",
+    "  [ -L \"$p\" ] || continue",
+    paste0(
+      "  cp -RL \"$p\" \"$p.crewssh-copy\" && rm \"$p\" && mv \"$p.crewssh-copy\" \"$p\" ",
+      "|| { [ -L \"$p\" ] && rm -rf \"$p.crewssh-copy\"; echo \"crew.ssh: copying $p failed\" >&2; exit 1; }"
+    ),
+    "done",
+    "echo \"[renv] $(ls \"$lib\" | wc -l) packages in $lib\""
+  )
+}
+isolate_cmds <- if (isTRUE(local_library)) {
+  paste(
+    c(
+      "echo '[renv] copy packages from the cache into the project library'",
+      copy_library_cmds(),
+      if (length(renv_profiles)) {
+        unlist(lapply(renv_profiles, function(p) {
+          c(
+            sprintf("echo '[renv] copy packages for profile %s'", p),
+            copy_library_cmds(sprintf("RENV_PROFILE=%s ", p))
+          )
+        }))
+      }
+    ),
+    collapse = "\n"
+  )
+} else {
+  "true"
+}
+
 remote_script <- sprintf(
   paste(
     "set -e",
@@ -112,6 +229,8 @@ remote_script <- sprintf(
     "%s",
     "echo '[renv] restore (R %s)'",
     "%s -e 'renv::restore(prompt = FALSE)'",
+    "%s",
+    "%s",
     "echo '[done]'",
     sep = "\n"
   ),
@@ -122,7 +241,9 @@ remote_script <- sprintf(
   branch,
   link_cmds,
   sub("^Rscript-?", "", rscript),
-  rscript
+  rscript,
+  profile_cmds,
+  isolate_cmds
 )
 
 ssh_opts <- c("-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
@@ -201,6 +322,12 @@ emit <- function(r) {
 
 cat(sprintf("Syncing %d node(s): %s\n", length(hosts), paste(hosts, collapse = ", ")))
 cat(sprintf("Branch: %s | remote Rscript: %s\n", branch, rscript))
+if (length(renv_profiles)) {
+  cat(sprintf("Extra renv profiles: %s\n", paste(renv_profiles, collapse = ", ")))
+}
+if (isTRUE(local_library)) {
+  cat("Local library: packages are copied from the renv cache into each node's library\n")
+}
 cat("\n[preflight] resolving OS codenames (read-only SSH) ...\n")
 
 control_codename <- host_codename(NULL)
