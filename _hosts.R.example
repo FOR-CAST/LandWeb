@@ -19,6 +19,9 @@ options(
   crew.ssh.tunnel = TRUE,
   ## remote Rscript (default tracks the renv.lock R version)
   crew.ssh.rscript = "Rscript-4.6.1",
+  ## sync-nodes.R: copy packages from the shared renv cache into each node's project
+  ## library after restoring, so worker starts read local disk (first sync copies it all)
+  # crew.ssh.local_library = TRUE,
   ## sync-nodes.R: git branch to sync (default: the control node's current branch)
   # crew.ssh.branch = "targets",
   ## sync-nodes.R: symlinks to (re)create in projdir on each node (linkname -> target).
