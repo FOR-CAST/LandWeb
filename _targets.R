@@ -85,6 +85,14 @@ if (file.exists("_hosts.R")) {
   source("_hosts.R")
 }
 
+## How long crew waits for a new worker to connect before counting it as failed and starting
+## another. crew never stops the slow one, so when NFS stalls hold workers at start-up (each
+## loads its packages from the shared renv cache), a short wait multiplies the workers: on
+## 2026-12-22 a local controller of 4 workers on a compute node grew to 349 this way. Starts
+## take 18-33 s on a loaded node; 300 s leaves room for a stall. (crew.ssh default 60 s,
+## crew_controller_local 30 s.)
+crew_seconds_launch <- 300
+
 primary_controller <- if (length(getOption("crew.ssh.nodes"))) {
   crew.ssh::crew_controller_ssh(
     name = "primary",
@@ -94,6 +102,7 @@ primary_controller <- if (length(getOption("crew.ssh.nodes"))) {
     tunnel = getOption("crew.ssh.tunnel", TRUE),
     ## NULL -> this session's Rscript path (homogeneous installs); override via crew.ssh.rscript
     rscript = getOption("crew.ssh.rscript"),
+    seconds_launch = crew_seconds_launch,
     seconds_idle = Inf,
     ## per-task and CONSECUTIVE (crew clears a task's count as soon as it returns a
     ## non-crash outcome), so this is "how many times may one rep restart". See the
@@ -126,6 +135,7 @@ primary_controller <- if (length(getOption("crew.ssh.nodes"))) {
   crew::crew_controller_local(
     name = "primary",
     workers = min(parallelly::availableCores(omit = 1), local$local_workers),
+    seconds_launch = crew_seconds_launch,
     seconds_idle = Inf,
     crashes_max = 2L,
     options_local = crew::crew_options_local(log_directory = file.path("logs", "crew"))
