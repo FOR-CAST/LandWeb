@@ -31,7 +31,9 @@
 ## contention between them). With `crew.ssh.local_library = TRUE` a third phase
 ## follows: 3. COPY: every node whose restore succeeded copies its packages, in
 ## parallel. It is a phase of its own so that a slow copy on a warm node does not
-## hold up its group's fan-out, and a failed one does not stop it.
+## hold up its group's fan-out, and a failed one does not stop it. All nodes copy at
+## once from the same cache, so a first sync (the whole library on every node) loads
+## a shared cache heavily: run it when the cache server is otherwise quiet.
 ##
 ## The CONTROL node is preflighted too: any worker group whose codename MATCHES the
 ## control node is assumed already warmed by the control node's own renv library
@@ -201,8 +203,11 @@ copy_library_cmds <- function(env = "") {
     ),
     "  s=\"$stage/${p##*/}\"",
     paste0(
-      "  cp -RL \"$p\" \"$s\" && rm \"$p\" && mv \"$s\" \"$p\" ",
-      "|| { [ -L \"$p\" ] && rm -rf \"$s\"; echo \"crew.ssh: copying $p failed\" >&2; exit 1; }"
+      "  cp -RL \"$p\" \"$s\" && rm \"$p\" && mv \"$s\" \"$p\" || { if [ -L \"$p\" ]; then ",
+      "rm -rf \"$s\"; echo \"crew.ssh: copying $p failed; it is still linked to the cache\" >&2; ",
+      "else echo \"crew.ssh: $p is missing: its link was removed but the copy could not be ",
+      "moved in; the copy is in $s, and the next sync's restore reinstalls the package\" >&2; ",
+      "fi; exit 1; }"
     ),
     "done",
     "rmdir \"$stage\"",
